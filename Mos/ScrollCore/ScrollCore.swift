@@ -108,6 +108,10 @@ class ScrollCore: ScrollActionPort {
         if scrollEvent.isTrackpad() {
             return Unmanaged.passUnretained(event)
         }
+        // 过滤远控合成滚轮 & 非白名单物理鼠标设备
+        if !ScrollUtils.shared.shouldProcessPhysicalScrollEvent(event) {
+            return Unmanaged.passUnretained(event)
+        }
         // 当事件来自远程桌面，且其发送的事件 isContinuous=1.0，此时跳过本地平滑
         if ScrollUtils.shared.isRemoteSmoothedEvent(event) {
             return Unmanaged.passUnretained(event)

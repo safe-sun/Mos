@@ -7,6 +7,9 @@
 //
 
 import Cocoa
+import Darwin
+import IOKit
+import IOKit.hid
 
 class ScrollUtils {
     
@@ -157,6 +160,167 @@ class ScrollUtils {
         // 检查 isContinuous 字段判断是否为连续的
         let isContinuous = event.getDoubleValueField(.scrollWheelEventIsContinuous)
         return isContinuous == 1.0  // 1.0 表示主控端已平滑
+    }
+
+    // MARK: - 物理鼠标设备过滤（屏蔽远控合成事件 + 按 VendorID/ProductID 精准匹配）
+
+    private struct DeviceFilterRule: Equatable {
+        let vendorID: Int
+        let productID: Int
+    }
+
+    private struct DeviceFilterConfig {
+        let enabled: Bool
+        let blockSyntheticEvents: Bool
+        let devices: [DeviceFilterRule]
+    }
+
+    private typealias CGEventCopyIOHIDEventFn = @convention(c) (CGEvent) -> UnsafeMutableRawPointer?
+    private typealias IOHIDEventGetSenderIDFn = @convention(c) (UnsafeMutableRawPointer) -> UInt64
+
+    private lazy var copyIOHIDEventFn: CGEventCopyIOHIDEventFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventCopyIOHIDEvent") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: CGEventCopyIOHIDEventFn.self)
+    }()
+
+    private lazy var getSenderIDFn: IOHIDEventGetSenderIDFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IOHIDEventGetSenderID") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: IOHIDEventGetSenderIDFn.self)
+    }()
+
+    private var senderDeviceCache: [UInt64: (vendorID: Int, productID: Int)?] = [:]
+    private var deviceFilterConfigCache = DeviceFilterConfig(enabled: true, blockSyntheticEvents: true, devices: [])
+    private var deviceFilterLastCheckTime: TimeInterval = 0
+    private var deviceFilterLastModDate: Date?
+
+    private static let deviceFilterConfigPath: String = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return "\(home)/.config/mos-device-filter.json"
+    }()
+
+    private func parseDeviceInt(_ raw: Any?) -> Int? {
+        if let n = raw as? Int { return n }
+        if let n = raw as? NSNumber { return n.intValue }
+        if let s = raw as? String {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("0x") {
+                return Int(trimmed.dropFirst(2), radix: 16)
+            }
+            return Int(trimmed)
+        }
+        return nil
+    }
+
+    private func loadDeviceFilterConfigIfNeeded() -> DeviceFilterConfig {
+        let now = Date().timeIntervalSinceReferenceDate
+        if now - deviceFilterLastCheckTime < 2.0 {
+            return deviceFilterConfigCache
+        }
+        deviceFilterLastCheckTime = now
+
+        let path = Self.deviceFilterConfigPath
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let modDate = attrs[.modificationDate] as? Date else {
+            if deviceFilterLastModDate != nil {
+                deviceFilterLastModDate = nil
+                deviceFilterConfigCache = DeviceFilterConfig(enabled: true, blockSyntheticEvents: true, devices: [])
+            }
+            return deviceFilterConfigCache
+        }
+
+        if deviceFilterLastModDate == modDate {
+            return deviceFilterConfigCache
+        }
+        deviceFilterLastModDate = modDate
+
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return deviceFilterConfigCache
+        }
+
+        let enabled = (json["enabled"] as? Bool) ?? true
+        let blockSynthetic = (json["blockSyntheticEvents"] as? Bool) ?? true
+        var rules: [DeviceFilterRule] = []
+        if let arr = json["devices"] as? [[String: Any]] {
+            for item in arr {
+                if let vid = parseDeviceInt(item["vendorID"]),
+                   let pid = parseDeviceInt(item["productID"]) {
+                    rules.append(DeviceFilterRule(vendorID: vid, productID: pid))
+                }
+            }
+        }
+        deviceFilterConfigCache = DeviceFilterConfig(
+            enabled: enabled,
+            blockSyntheticEvents: blockSynthetic,
+            devices: rules
+        )
+        NSLog("[MosDeviceFilter] Loaded config: enabled=\(enabled), blockSynthetic=\(blockSynthetic), devices=\(rules.count)")
+        return deviceFilterConfigCache
+    }
+
+    private func hardwareIDs(for event: CGEvent) -> (vendorID: Int, productID: Int)? {
+        guard let copyFn = copyIOHIDEventFn, let senderFn = getSenderIDFn else {
+            return nil
+        }
+        guard let hidEventPtr = copyFn(event) else {
+            return nil
+        }
+        let senderID = senderFn(hidEventPtr)
+        Unmanaged<AnyObject>.fromOpaque(hidEventPtr).release()
+        guard senderID != 0 else {
+            return nil
+        }
+        if let cached = senderDeviceCache[senderID] {
+            return cached
+        }
+
+        let matching = IORegistryEntryIDMatching(senderID)
+        let service = IOServiceGetMatchingService(0, matching)
+        guard service != 0 else {
+            senderDeviceCache[senderID] = nil
+            return nil
+        }
+        defer { IOObjectRelease(service) }
+
+        let opts = IOOptionBits(kIORegistryIterateRecursively | kIORegistryIterateParents)
+        let vidProp = IORegistryEntrySearchCFProperty(service, kIOServicePlane, kIOHIDVendorIDKey as CFString, kCFAllocatorDefault, opts)
+        let pidProp = IORegistryEntrySearchCFProperty(service, kIOServicePlane, kIOHIDProductIDKey as CFString, kCFAllocatorDefault, opts)
+
+        if let vid = (vidProp as? NSNumber)?.intValue,
+           let pid = (pidProp as? NSNumber)?.intValue {
+            let result = (vendorID: vid, productID: pid)
+            senderDeviceCache[senderID] = result
+            return result
+        }
+        senderDeviceCache[senderID] = nil
+        return nil
+    }
+
+    /// 返回 true 表示允许 Mos 处理该滚轮事件；返回 false 表示跳过（原样放行）
+    func shouldProcessPhysicalScrollEvent(_ event: CGEvent) -> Bool {
+        let cfg = loadDeviceFilterConfigIfNeeded()
+        if !cfg.enabled {
+            return true
+        }
+        // 1. 屏蔽所有由其他用户态进程注入的合成滚轮事件（如 CrossDesk / RustDesk / UU远程）
+        if cfg.blockSyntheticEvents {
+            let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+            if sourcePID != 0 {
+                return false
+            }
+        }
+        // 2. 若配置了物理鼠标 VendorID/ProductID 白名单，则只处理白名单内的物理硬件
+        if !cfg.devices.isEmpty {
+            guard let hw = hardwareIDs(for: event) else {
+                return false
+            }
+            return cfg.devices.contains { $0.vendorID == hw.vendorID && $0.productID == hw.productID }
+        }
+        return true
     }
 
     // MARK: - 滚动参数: 热键

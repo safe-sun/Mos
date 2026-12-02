@@ -1,0 +1,46 @@
+name: Build Custom Mos (macOS)
+
+on:
+  push:
+    branches: [custom-device-filter]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Build Mos.app (Release, ad-hoc signed)
+        run: |
+          xcodebuild \
+            -project Mos.xcodeproj \
+            -scheme Debug \
+            -configuration Release \
+            -arch arm64 \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="-" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=YES \
+            DEVELOPMENT_TEAM="" \
+            ENABLE_HARDENED_RUNTIME=NO \
+            build
+
+      - name: Package Mos.app
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release/Mos.app"
+          test -d "$APP_PATH"
+          codesign --force --deep --sign - "$APP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" Mos-custom-arm64.zip
+          ls -lh Mos-custom-arm64.zip
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mos-custom-arm64
+          path: Mos-custom-arm64.zip
+          retention-days: 7
